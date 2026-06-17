@@ -761,6 +761,12 @@ int LiSendMultiControllerEvent(short controllerNumber, short activeGamepadMask,
     int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
     short leftStickX, short leftStickY, short rightStickX, short rightStickY);
 
+// This function sends a controller event immediately instead of queuing it for
+// input stream batching. Use this only for latency-sensitive controller polling.
+int LiSendMultiControllerEventFast(short controllerNumber, short activeGamepadMask,
+    int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
+    short leftStickX, short leftStickY, short rightStickX, short rightStickY);
+
 // This function provides a method of informing the host of the available buttons and capabilities
 // on a new controller. This is the recommended approach for indicating the arrival of a new controller.
 //

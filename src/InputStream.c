@@ -11,6 +11,7 @@ static PPLT_CRYPTO_CONTEXT cryptoContext;
 static LINKED_BLOCKING_QUEUE packetQueue;
 static LINKED_BLOCKING_QUEUE packetHolderFreeList;
 static PLT_THREAD inputSendThread;
+static PLT_MUTEX inputSendMutex;
 
 static float absCurrentPosX;
 static float absCurrentPosY;
@@ -51,6 +52,7 @@ typedef struct _PACKET_HOLDER {
     LINKED_BLOCKING_QUEUE_ENTRY entry;
     uint32_t enetPacketFlags;
     uint8_t channelId;
+    bool skipSend;
 
     // The union must be the last member since we abuse the NV_UNICODE_PACKET
     // text field to store variable length data which gets split before being
@@ -122,6 +124,7 @@ int initializeInputStream(void) {
     memset(&currentRelativeMouseState, 0, sizeof(currentRelativeMouseState));
     memset(&currentAbsoluteMouseState, 0, sizeof(currentAbsoluteMouseState));
     PltCreateMutex(&batchedInputMutex);
+    PltCreateMutex(&inputSendMutex);
 
     return 0;
 }
@@ -155,6 +158,7 @@ void destroyInputStream(void) {
     }
 
     PltDeleteMutex(&batchedInputMutex);
+    PltDeleteMutex(&inputSendMutex);
 }
 
 static int encryptData(unsigned char* plaintext, int plaintextLen,
@@ -212,12 +216,17 @@ static PPACKET_HOLDER allocatePacketHolder(int extraLength) {
         // but this is on purpose. It allows us assume we have a full holder even
         // if packetLength < sizeof(*holder) and put this allocation into the free
         // list.
-        return malloc(sizeof(*holder) + extraLength);
+        holder = malloc(sizeof(*holder) + extraLength);
+        if (holder != NULL) {
+            holder->skipSend = false;
+        }
+        return holder;
     }
 
     // Grab an entry from the free list (if available)
     err = LbqPollQueueElement(&packetHolderFreeList, (void**)&holder);
     if (err == LBQ_SUCCESS) {
+        holder->skipSend = false;
         return holder;
     }
     else if (err == LBQ_INTERRUPTED) {
@@ -228,11 +237,17 @@ static PPACKET_HOLDER allocatePacketHolder(int extraLength) {
         LC_ASSERT(err == LBQ_NO_ELEMENT);
 
         // Otherwise we'll have to allocate
-        return malloc(sizeof(*holder));
+        holder = malloc(sizeof(*holder));
     }
+
+    if (holder != NULL) {
+        holder->skipSend = false;
+    }
+
+    return holder;
 }
 
-static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
+static bool sendInputPacketInternal(PPACKET_HOLDER holder, bool moreData) {
     SOCK_RET err;
 
     // On GFE 3.22, the entire control stream is encrypted (and support for separate RI encrypted)
@@ -306,6 +321,16 @@ static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
     return true;
 }
 
+static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
+    bool ret;
+
+    PltLockMutex(&inputSendMutex);
+    ret = sendInputPacketInternal(holder, moreData);
+    PltUnlockMutex(&inputSendMutex);
+
+    return ret;
+}
+
 static void floatToNetfloat(float in, netfloat out) {
     if (IS_LITTLE_ENDIAN()) {
         memcpy(out, &in, sizeof(in));
@@ -339,6 +364,8 @@ static void inputSendThreadProc(void* context) {
     uint64_t lastPenPacketTime = 0;
 
     while (!PltIsThreadInterrupted(&inputSendThread)) {
+        bool skipSend = false;
+
         err = LbqWaitForQueueElement(&packetQueue, (void**)&holder);
         if (err != LBQ_SUCCESS) {
             return;
@@ -352,6 +379,8 @@ static void inputSendThreadProc(void* context) {
 
             PltLockMutex(&batchedInputMutex);
 
+            skipSend = holder->skipSend;
+
             // It's possible that the enqueuing code already moved on to batching into a new
             // packet because something (like a button change) forced it to end the batch.
             // We only need to stop batching into the current packet we're sending here, so
@@ -361,6 +390,11 @@ static void inputSendThreadProc(void* context) {
             }
 
             PltUnlockMutex(&batchedInputMutex);
+
+            if (skipSend) {
+                freePacketHolder(holder);
+                continue;
+            }
         }
         // If it's a relative mouse move packet, we can do batching
         else if (holder->packet.header.magic == relMouseMagicLE) {
@@ -995,9 +1029,77 @@ int LiSendUtf8TextEvent(const char *text, unsigned int length) {
     return err;
 }
 
-static int sendControllerEventInternal(short controllerNumber, short activeGamepadMask,
+static void populateControllerPacket(PPACKET_HOLDER holder, short controllerNumber, short activeGamepadMask,
     int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
     short leftStickX, short leftStickY, short rightStickX, short rightStickY)
+{
+    if (AppVersionQuad[0] == 3) {
+        // Generation 3 servers don't support multiple controllers so we send
+        // the legacy packet
+        holder->packet.controller.header.size = BE32(sizeof(NV_CONTROLLER_PACKET) - sizeof(uint32_t));
+        holder->packet.controller.header.magic = LE32(CONTROLLER_MAGIC);
+        holder->packet.controller.headerB = LE16(C_HEADER_B);
+        holder->packet.controller.buttonFlags = LE16(buttonFlags);
+        holder->packet.controller.leftTrigger = leftTrigger;
+        holder->packet.controller.rightTrigger = rightTrigger;
+        holder->packet.controller.leftStickX = LE16(leftStickX);
+        holder->packet.controller.leftStickY = LE16(leftStickY);
+        holder->packet.controller.rightStickX = LE16(rightStickX);
+        holder->packet.controller.rightStickY = LE16(rightStickY);
+        holder->packet.controller.tailA = LE32(C_TAIL_A);
+        holder->packet.controller.tailB = LE16(C_TAIL_B);
+    }
+    else {
+        // Generation 4+ servers support passing the controller number
+        holder->packet.multiController.header.size = BE32(sizeof(NV_MULTI_CONTROLLER_PACKET) - sizeof(uint32_t));
+
+        // On Gen 5 servers, the header code is decremented by one
+        if (AppVersionQuad[0] >= 5) {
+            holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC_GEN5);
+        }
+        else {
+            holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC);
+        }
+
+        holder->packet.multiController.headerB = LE16(MC_HEADER_B);
+        holder->packet.multiController.controllerNumber = LE16(controllerNumber);
+        holder->packet.multiController.activeGamepadMask = LE16(activeGamepadMask);
+        holder->packet.multiController.midB = LE16(MC_MID_B);
+        holder->packet.multiController.buttonFlags = LE16((short)buttonFlags);
+        holder->packet.multiController.leftTrigger = leftTrigger;
+        holder->packet.multiController.rightTrigger = rightTrigger;
+        holder->packet.multiController.leftStickX = LE16(leftStickX);
+        holder->packet.multiController.leftStickY = LE16(leftStickY);
+        holder->packet.multiController.rightStickX = LE16(rightStickX);
+        holder->packet.multiController.rightStickY = LE16(rightStickY);
+        holder->packet.multiController.tailA = LE16(MC_TAIL_A);
+        holder->packet.multiController.buttonFlags2 = IS_SUNSHINE() ? LE16((short)(buttonFlags >> 16)) : 0;
+        holder->packet.multiController.tailB = LE16(MC_TAIL_B);
+    }
+}
+
+static void cancelQueuedControllerPacket(short controllerNumber) {
+    PPACKET_HOLDER holder;
+
+    if (AppVersionQuad[0] <= 3) {
+        return;
+    }
+
+    PltLockMutex(&batchedInputMutex);
+
+    holder = currentQueuedControllerPacket[controllerNumber];
+    if (holder != NULL) {
+        holder->skipSend = true;
+        currentQueuedControllerPacket[controllerNumber] = NULL;
+    }
+
+    PltUnlockMutex(&batchedInputMutex);
+}
+
+static int sendControllerEventInternal(short controllerNumber, short activeGamepadMask,
+    int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
+    short leftStickX, short leftStickY, short rightStickX, short rightStickY,
+    bool directSend)
 {
     PPACKET_HOLDER holder;
     int err;
@@ -1035,6 +1137,33 @@ static int sendControllerEventInternal(short controllerNumber, short activeGamep
     else {
         // Sunshine supports up to 16 (max number of bits in activeGamepadMask)
         controllerNumber %= MAX_GAMEPADS;
+    }
+
+    if (directSend) {
+        cancelQueuedControllerPacket(controllerNumber);
+
+        holder = allocatePacketHolder(0);
+        if (holder == NULL) {
+            return -1;
+        }
+
+        // Send each controller on a separate channel
+        holder->channelId = CTRL_CHANNEL_GAMEPAD_BASE + controllerNumber;
+
+        // Keep reliability for button-up/button-down correctness.
+        holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
+
+        populateControllerPacket(holder, controllerNumber, activeGamepadMask,
+            buttonFlags, leftTrigger, rightTrigger,
+            leftStickX, leftStickY, rightStickX, rightStickY);
+
+        if (!sendInputPacket(holder, false)) {
+            freePacketHolder(holder);
+            return -1;
+        }
+
+        freePacketHolder(holder);
+        return 0;
     }
 
     // The batched input mutex protects against the enqueued packet being processed
@@ -1084,53 +1213,13 @@ static int sendControllerEventInternal(short controllerNumber, short activeGamep
         PltLockMutex(&batchedInputMutex);
     }
 
-    if (AppVersionQuad[0] == 3) {
-        // Generation 3 servers don't support multiple controllers so we send
-        // the legacy packet
-        holder->packet.controller.header.size = BE32(sizeof(NV_CONTROLLER_PACKET) - sizeof(uint32_t));
-        holder->packet.controller.header.magic = LE32(CONTROLLER_MAGIC);
-        holder->packet.controller.headerB = LE16(C_HEADER_B);
-        holder->packet.controller.buttonFlags = LE16(buttonFlags);
-        holder->packet.controller.leftTrigger = leftTrigger;
-        holder->packet.controller.rightTrigger = rightTrigger;
-        holder->packet.controller.leftStickX = LE16(leftStickX);
-        holder->packet.controller.leftStickY = LE16(leftStickY);
-        holder->packet.controller.rightStickX = LE16(rightStickX);
-        holder->packet.controller.rightStickY = LE16(rightStickY);
-        holder->packet.controller.tailA = LE32(C_TAIL_A);
-        holder->packet.controller.tailB = LE16(C_TAIL_B);
-    }
-    else {
-        // Generation 4+ servers support passing the controller number
-        holder->packet.multiController.header.size = BE32(sizeof(NV_MULTI_CONTROLLER_PACKET) - sizeof(uint32_t));
+    populateControllerPacket(holder, controllerNumber, activeGamepadMask,
+        buttonFlags, leftTrigger, rightTrigger,
+        leftStickX, leftStickY, rightStickX, rightStickY);
 
-        // On Gen 5 servers, the header code is decremented by one
-        if (AppVersionQuad[0] >= 5) {
-            holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC_GEN5);
-        }
-        else {
-            holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC);
-        }
-
-        holder->packet.multiController.headerB = LE16(MC_HEADER_B);
-        holder->packet.multiController.controllerNumber = LE16(controllerNumber);
-        holder->packet.multiController.activeGamepadMask = LE16(activeGamepadMask);
-        holder->packet.multiController.midB = LE16(MC_MID_B);
-        holder->packet.multiController.buttonFlags = LE16((short)buttonFlags);
-        holder->packet.multiController.leftTrigger = leftTrigger;
-        holder->packet.multiController.rightTrigger = rightTrigger;
-        holder->packet.multiController.leftStickX = LE16(leftStickX);
-        holder->packet.multiController.leftStickY = LE16(leftStickY);
-        holder->packet.multiController.rightStickX = LE16(rightStickX);
-        holder->packet.multiController.rightStickY = LE16(rightStickY);
-        holder->packet.multiController.tailA = LE16(MC_TAIL_A);
-        holder->packet.multiController.buttonFlags2 = IS_SUNSHINE() ? LE16((short)(buttonFlags >> 16)) : 0;
-        holder->packet.multiController.tailB = LE16(MC_TAIL_B);
-
-        if (enqueueHolder) {
-            // Make this new packet holder the current enqueued packet
-            currentQueuedControllerPacket[controllerNumber] = holder;
-        }
+    if (enqueueHolder && AppVersionQuad[0] != 3) {
+        // Make this new packet holder the current enqueued packet
+        currentQueuedControllerPacket[controllerNumber] = holder;
     }
 
     // We can unlock the batched input mutex before enqueuing the new holder because
@@ -1166,7 +1255,7 @@ int LiSendControllerEvent(int buttonFlags, unsigned char leftTrigger, unsigned c
     short leftStickX, short leftStickY, short rightStickX, short rightStickY)
 {
     return sendControllerEventInternal(0, 0x1, buttonFlags, leftTrigger, rightTrigger,
-        leftStickX, leftStickY, rightStickX, rightStickY);
+        leftStickX, leftStickY, rightStickX, rightStickY, false);
 }
 
 // Send a controller event to the streaming machine
@@ -1176,7 +1265,17 @@ int LiSendMultiControllerEvent(short controllerNumber, short activeGamepadMask,
 {
     return sendControllerEventInternal(controllerNumber, activeGamepadMask,
         buttonFlags, leftTrigger, rightTrigger,
-        leftStickX, leftStickY, rightStickX, rightStickY);
+        leftStickX, leftStickY, rightStickX, rightStickY, false);
+}
+
+// Send a controller event immediately, bypassing the input packet queue.
+int LiSendMultiControllerEventFast(short controllerNumber, short activeGamepadMask,
+    int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
+    short leftStickX, short leftStickY, short rightStickX, short rightStickY)
+{
+    return sendControllerEventInternal(controllerNumber, activeGamepadMask,
+        buttonFlags, leftTrigger, rightTrigger,
+        leftStickX, leftStickY, rightStickX, rightStickY, true);
 }
 
 // Send a high resolution scroll event to the streaming machine
